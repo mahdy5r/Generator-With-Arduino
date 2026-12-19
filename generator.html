@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arduino Function Generator</title>
+<style>
+  :root { --bg:#0b0f0c; --panel:#141a16; --line:#25302a; --txt:#cfe8d5; --acc:#39ff7a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:14px/1.4 system-ui, sans-serif; padding:12px; }
+  h1 { font-size:16px; margin:0 0 10px; letter-spacing:.05em; }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:10px; }
+  button { background:#1d2620; color:var(--txt); border:1px solid var(--line); border-radius:6px; padding:6px 14px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--acc); }
+  button.active { background:var(--acc); color:#04140a; border-color:var(--acc); font-weight:600; }
+  button.off { background:#3a1b1b; border-color:#7a2e2e; }
+  .led { width:10px; height:10px; border-radius:50%; background:#c33; display:inline-block; margin-right:6px; }
+  .led.on { background:var(--acc); box-shadow:0 0 8px var(--acc); }
+  .sep { width:1px; height:24px; background:var(--line); }
+  canvas { width:100%; height:auto; display:block; background:#050806; border:2px solid var(--line); border-radius:8px; }
+  .knobs { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-top:10px; }
+  .knob { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px; text-align:center; user-select:none; transition:opacity .2s; }
+  .knob.dim { opacity:.35; pointer-events:none; }
+  .kl { font-size:12px; text-transform:uppercase; opacity:.7; }
+  .knob svg { touch-action:none; cursor:grab; }
+  .knob svg:active { cursor:grabbing; }
+  .knob .body { fill:#1d2620; stroke:#33443a; stroke-width:2; }
+  .knob .track { fill:none; stroke:#26332b; stroke-width:5; stroke-linecap:round; }
+  .knob .val { fill:none; stroke:var(--acc); stroke-width:5; stroke-linecap:round; }
+  .knob .ptr line { stroke:var(--acc); stroke-width:4; stroke-linecap:round; }
+  .kv { display:flex; justify-content:center; align-items:center; gap:4px; }
+  .kv input { width:80px; background:#0b0f0c; color:var(--acc); border:1px solid var(--line); border-radius:6px; padding:4px 6px; font:600 15px ui-monospace, monospace; text-align:right; }
+  .meas { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; margin-top:10px; }
+  .meas div { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .meas span { display:block; font-size:11px; opacity:.6; text-transform:uppercase; }
+  .meas b { font:600 18px ui-monospace, monospace; color:var(--acc); }
+  #msg { margin-top:10px; font-size:12px; opacity:.7; }
+  #clip { color:#ffb347; font-weight:600; margin-left:8px; }
+</style>
+</head>
+<body>
+<h1>ARDUINO FUNCTION GENERATOR &middot; PIN 9 &middot; 0&ndash;5 V</h1>
+
+<div class="bar">
+  <button id="connect">Connect Arduino</button>
+  <span><i class="led" id="led"></i><span id="status">Disconnected</span></span>
+  <i class="sep"></i>
+  <button class="wave active" data-w="0">Sine</button>
+  <button class="wave" data-w="1">Square</button>
+  <button class="wave" data-w="2">Triangle</button>
+  <button class="wave" data-w="3">Sawtooth</button>
+  <i class="sep"></i>
+  <button id="out">Output ON</button>
+  <span id="clip"></span>
+</div>
+
+<canvas id="scr" width="1000" height="500"></canvas>
+
+<div class="knobs" id="knobs"></div>
+
+<div class="meas">
+  <div><span>Frequency</span><b id="m-f">&mdash;</b></div>
+  <div><span>Period</span><b id="m-t">&mdash;</b></div>
+  <div><span>Vpp</span><b id="m-pp">&mdash;</b></div>
+  <div><span>Vmax</span><b id="m-max">&mdash;</b></div>
+  <div><span>Vmin</span><b id="m-min">&mdash;</b></div>
+  <div><span>Vavg</span><b id="m-avg">&mdash;</b></div>
+  <div><span>Time/div</span><b id="m-td">&mdash;</b></div>
+</div>
+<div id="msg">Use Chrome or Edge, and close the Arduino IDE Serial Monitor first. Press on a knob and move the mouse in a circle around it to turn it (Shift = fine), or use the mouse wheel, type a value, or double-click to reset. The screen shows the waveform the Arduino reports it is generating (8-bit PWM, about 20 mV per step). The trace scrolls at a visual speed that grows with frequency (slowed down so you can see it); the real period is in the readouts. The Time/div knob zooms the time axis (limited to 0.5&ndash;40 periods on screen).</div>
+
+<script>
+const W = 1000, H = 500;
+const ctx = document.getElementById('scr').getContext('2d');
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+const state = { w: 0, f: 100, a: 2, o: 2.5, d: 50, en: true };
+let port = null, writer = null, reader = null;
+let connected = false, frame = null, lastRx = 0, rxBuf = '';
+
+// ---------- serial ----------
+$('connect').onclick = async () => {
+  if (connected) { await cleanup(); return; }
+  if (!('serial' in navigator)) { alert('Web Serial is not supported. Use Chrome or Edge.'); return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 250000 });
+  } catch (e) { port = null; return; }
+  writer = port.writable.getWriter();
+  connected = true; frame = null; rxBuf = ''; lastRx = performance.now();
+  setStatus();
+  readLoop();
+  setTimeout(() => { if (connected && !frame) sendSettings(); }, 2500);   // fallback if no READY seen
+};
+
+async function readLoop() {
+  try {
+    reader = port.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      rxBuf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = rxBuf.indexOf('\n')) >= 0) { onLine(rxBuf.slice(0, i).trim()); rxBuf = rxBuf.slice(i + 1); }
+      if (rxBuf.length > 4000) rxBuf = '';
+    }
+  } catch (e) { /* unplugged or port error */ }
+  await cleanup();
+}
+
+async function cleanup() {
+  connected = false; frame = null; rxBuf = '';
+  try { await reader?.cancel(); } catch {}
+  try { reader?.releaseLock(); } catch {}
+  try { writer?.releaseLock(); } catch {}
+  try { await port?.close(); } catch {}
+  reader = writer = port = null;
+  setStatus(); clearMeas();
+}
+navigator.serial?.addEventListener('disconnect', e => { if (e.target === port) cleanup(); });
+
+function onLine(line) {
+  lastRx = performance.now();
+  if (line === 'READY') { sendSettings(); return; }
+  if (line.startsWith('D,')) {
+    const p = line.split(',');
+    const f = parseFloat(p[1]);
+    const s = p.slice(2).map(Number);
+    if (s.length === 128 && s.every(Number.isFinite) && Number.isFinite(f)) frame = { f, s, w: state.w };
+  }
+}
+
+function setStatus() {
+  $('led').classList.toggle('on', connected);
+  $('status').textContent = connected ? 'Connected' : 'Disconnected';
+  $('connect').textContent = connected ? 'Disconnect' : 'Connect Arduino';
+}
+
+let sendT = null;
+function scheduleSend() { if (!sendT) sendT = setTimeout(() => { sendT = null; sendSettings(); }, 40); }
+function sendSettings() {
+  if (!writer) return;
+  const line = `S${state.w} ${Math.round(state.f * 10)} ${Math.round(state.a * 1000)} ${Math.round(state.o * 1000)} ${Math.round(state.d)} ${state.en ? 1 : 0}\n`;
+  writer.write(enc.encode(line)).catch(() => {});
+}
+
+// ---------- controls ----------
+document.querySelectorAll('.wave').forEach(b => b.onclick = () => {
+  state.w = +b.dataset.w;
+  document.querySelectorAll('.wave').forEach(x => x.classList.toggle('active', x === b));
+  knobs.d.root.classList.toggle('dim', state.w !== 1);
+  scheduleSend();
+});
+$('out').onclick = () => {
+  state.en = !state.en;
+  $('out').textContent = state.en ? 'Output ON' : 'Output OFF';
+  $('out').classList.toggle('off', !state.en);
+  scheduleSend();
+};
+
+// ---------- knobs ----------
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+function polar(a, r) { const t = a * Math.PI / 180; return [r * Math.sin(t), -r * Math.cos(t)]; }
+function arc(a0, a1, r) {
+  if (a1 - a0 < 0.5) return '';
+  const [x0, y0] = polar(a0, r), [x1, y1] = polar(a1, r);
+  return `M${x0.toFixed(2)} ${y0.toFixed(2)} A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+}
+
+function makeKnob(cfg) {
+  const root = document.createElement('div');
+  root.className = 'knob';
+  root.innerHTML = `
+    <div class="kl">${cfg.label}</div>
+    <svg viewBox="-60 -60 120 120" width="120" height="120">
+      <path class="track" d="${arc(-135, 135, 52)}"/>
+      <path class="val"/>
+      <circle class="body" r="40"/>
+      <g class="ptr"><line x1="0" y1="-12" x2="0" y2="-34"/></g>
+    </svg>
+    <div class="kv"><input type="number" step="any"><span>${cfg.unit}</span></div>`;
+  $('knobs').appendChild(root);
+  const svg = root.querySelector('svg'), val = root.querySelector('.val'), ptr = root.querySelector('.ptr'), inp = root.querySelector('input');
+  let v = cfg.value;
+  const toT = x => cfg.log ? Math.log(x / cfg.min) / Math.log(cfg.max / cfg.min) : (x - cfg.min) / (cfg.max - cfg.min);
+  const fromT = t => cfg.log ? cfg.min * Math.exp(t * Math.log(cfg.max / cfg.min)) : cfg.min + t * (cfg.max - cfg.min);
+  const round = x => +x.toFixed(cfg.dec);
+
+  function draw() {
+    const ang = -135 + 270 * toT(v);
+    ptr.setAttribute('transform', `rotate(${ang})`);
+    val.setAttribute('d', arc(-135, ang, 52));
+    if (document.activeElement !== inp) inp.value = v.toFixed(cfg.dec);
+  }
+  function set(x, notify = true) {
+    v = round(clamp(x, cfg.min, cfg.max));
+    draw();
+    if (notify) cfg.onChange(v);
+  }
+
+  // circular drag: the knob follows the angle of the mouse around its center
+  let dragging = false, lastA = 0, tNow = 0;
+  const angleOf = e => {
+    const r = svg.getBoundingClientRect();
+    const dx = e.clientX - (r.left + r.width / 2), dy = e.clientY - (r.top + r.height / 2);
+    return { a: Math.atan2(dx, -dy) * 180 / Math.PI, d: Math.hypot(dx, dy) };
+  };
+  svg.addEventListener('pointerdown', e => { dragging = true; lastA = angleOf(e).a; tNow = toT(v); svg.setPointerCapture(e.pointerId); });
+  svg.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    const { a, d } = angleOf(e);
+    if (d < 8) return;                                   // too close to the center, angle is unstable
+    let da = a - lastA;
+    if (da > 180) da -= 360; else if (da < -180) da += 360;
+    lastA = a;
+    tNow = clamp(tNow + da / 270 * (e.shiftKey ? 0.2 : 1), 0, 1);
+    set(fromT(tNow));
+  });
+  svg.addEventListener('pointerup', () => dragging = false);
+  svg.addEventListener('wheel', e => { e.preventDefault(); set(fromT(clamp(toT(v) - Math.sign(e.deltaY) * (e.shiftKey ? 0.002 : 0.01), 0, 1))); }, { passive: false });
+  svg.addEventListener('dblclick', () => set(cfg.value));
+  inp.addEventListener('change', () => { const x = parseFloat(inp.value); if (Number.isFinite(x)) set(x); else draw(); });
+  inp.addEventListener('blur', draw);
+
+  set(cfg.value, false);
+  return { root, set };
+}
+
+const view = { tdiv: 0.002 };   // time per division in seconds (display only, not sent to the Arduino)
+const knobs = {
+  f: makeKnob({ label: 'Frequency', unit: 'Hz', min: 1, max: 5000, log: true, value: 100, dec: 1, onChange: x => { state.f = x; scheduleSend(); } }),
+  a: makeKnob({ label: 'Amplitude (Vpp)', unit: 'V', min: 0, max: 5, value: 2, dec: 2, onChange: x => { state.a = x; scheduleSend(); } }),
+  o: makeKnob({ label: 'Offset', unit: 'V', min: 0, max: 5, value: 2.5, dec: 2, onChange: x => { state.o = x; scheduleSend(); } }),
+  d: makeKnob({ label: 'Duty (square)', unit: '%', min: 1, max: 99, value: 50, dec: 0, onChange: x => { state.d = x; scheduleSend(); } }),
+  t: makeKnob({ label: 'Time/div', unit: 'ms', min: 0.01, max: 1000, log: true, value: 2, dec: 2, onChange: x => { view.tdiv = x / 1000; } }),
+};
+knobs.d.root.classList.add('dim');
+
+// ---------- screen ----------
+function grid() {
+  ctx.fillStyle = '#050806'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#16251b'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 0; i <= 10; i++) { ctx.moveTo(i * W / 10, 0); ctx.lineTo(i * W / 10, H); ctx.moveTo(0, i * H / 10); ctx.lineTo(W, i * H / 10); }
+  ctx.stroke();
+  ctx.strokeStyle = '#2b4a36';
+  ctx.beginPath(); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H); ctx.stroke();
+  ctx.fillStyle = '#4b7a5c'; ctx.font = '11px ui-monospace, monospace';
+  for (let i = 0; i <= 10; i += 2) ctx.fillText((5 - i * 0.5).toFixed(1) + ' V', 4, Math.min(H - 4, i * H / 10 + 12));
+}
+const yOf = v => H - (v / 5) * H;
+const fmtF = f => f >= 1000 ? (f / 1000).toFixed(3) + ' kHz' : f.toFixed(2) + ' Hz';
+const fmtT = t => t >= 1 ? t.toFixed(2) + ' s' : t >= 1e-3 ? (t * 1e3).toFixed(2) + ' ms' : (t * 1e6).toFixed(1) + ' \u00b5s';
+
+let scrollPos = 0, lastTs = 0;
+function render(ts) {
+  grid();
+  const now = performance.now();
+  const dt = lastTs ? Math.min(0.1, (ts - lastTs) / 1000) : 0;
+  lastTs = ts;
+  const alive = connected && frame && (now - lastRx < 1500);
+  if (!alive) {
+    ctx.fillStyle = '#3a5a46'; ctx.font = '600 28px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(connected ? (frame ? 'NO SIGNAL' : 'WAITING FOR ARDUINO...') : 'NO SIGNAL', W / 2, H / 2 - 10);
+    ctx.textAlign = 'left';
+    clearMeas();
+    $('clip').textContent = '';
+    requestAnimationFrame(render); return;
+  }
+
+  const v = frame.s.map(x => x * 5 / 255);
+  const wave = state.w;
+  const pRaw = 10 * view.tdiv * frame.f;                       // periods across the 10 divisions
+  const P = clamp(pRaw, 0.5, 40);
+  const speed = Math.min(8, 0.15 * Math.sqrt(frame.f));        // visual periods per second, grows with frequency
+  scrollPos = (scrollPos + speed * dt) % 1;                    // phase offset, in periods
+  ctx.strokeStyle = '#39ff7a'; ctx.lineWidth = 2; ctx.shadowColor = '#39ff7a'; ctx.shadowBlur = 6;
+  ctx.beginPath();
+  let prevY = 0;
+  for (let x = 0; x <= W; x += 2) {
+    const ph = (((x / W * P + scrollPos) % 1) + 1) % 1 * 128;
+    const i = Math.floor(ph), fr = ph - i;
+    const y = wave === 1 ? yOf(v[i]) : yOf(v[i] * (1 - fr) + v[(i + 1) % 128] * fr);
+    if (x === 0) ctx.moveTo(x, y);
+    else { if (wave === 1) ctx.lineTo(x, prevY); ctx.lineTo(x, y); }   // square: sharp edges
+    prevY = y;
+  }
+  ctx.stroke(); ctx.shadowBlur = 0; ctx.lineWidth = 1;
+
+  let mx = -1, mn = 99, sum = 0;
+  for (const x of v) { if (x > mx) mx = x; if (x < mn) mn = x; sum += x; }
+  const T = 1 / frame.f;
+  $('m-f').textContent = fmtF(frame.f);
+  $('m-t').textContent = fmtT(T);
+  $('m-pp').textContent = (mx - mn).toFixed(2) + ' V';
+  $('m-max').textContent = mx.toFixed(2) + ' V';
+  $('m-min').textContent = mn.toFixed(2) + ' V';
+  $('m-avg').textContent = (sum / 128).toFixed(2) + ' V';
+  $('m-td').textContent = fmtT(P * T / 10) + (P !== pRaw ? ' (limit)' : '');
+  $('clip').textContent = (state.en && (state.o + state.a / 2 > 5.001 || state.o - state.a / 2 < -0.001)) ? 'Clipped to 0\u20135 V' : '';
+  requestAnimationFrame(render);
+}
+function clearMeas() { for (const id of ['m-f','m-t','m-pp','m-max','m-min','m-avg','m-td']) $(id).textContent = '\u2014'; }
+
+setStatus(); render();
+</script>
+</body>
+</html>
