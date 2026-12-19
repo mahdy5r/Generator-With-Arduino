@@ -36,6 +36,8 @@
   .meas b { font:600 18px ui-monospace, monospace; color:var(--acc); }
   #msg { margin-top:10px; font-size:12px; opacity:.7; }
   #clip { color:#ffb347; font-weight:600; margin-left:8px; }
+  #shareLink { background:#0b0f0c; color:var(--acc); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:12px ui-monospace, monospace; width:280px; }
+  #viewBadge { background:#1d2620; border:1px solid var(--acc); color:var(--acc); border-radius:6px; padding:4px 10px; font-weight:600; letter-spacing:.08em; }
 </style>
 </head>
 <body>
@@ -52,6 +54,12 @@
   <i class="sep"></i>
   <button id="out">Output ON</button>
   <span id="clip"></span>
+  <i class="sep"></i>
+  <button id="share">Share link</button>
+  <input id="shareLink" readonly style="display:none">
+  <button id="copy" style="display:none">Copy</button>
+  <label id="ctlWrap" style="display:none"><input type="checkbox" id="allowCtl"> Allow friend to control</label>
+  <span id="viewBadge" style="display:none">VIEW ONLY</span>
 </div>
 
 <canvas id="scr" width="1000" height="500"></canvas>
@@ -67,8 +75,9 @@
   <div><span>Vavg</span><b id="m-avg">&mdash;</b></div>
   <div><span>Time/div</span><b id="m-td">&mdash;</b></div>
 </div>
-<div id="msg">Use Chrome or Edge, and close the Arduino IDE Serial Monitor first. Press on a knob and move the mouse in a circle around it to turn it (Shift = fine), or use the mouse wheel, type a value, or double-click to reset. The screen shows the waveform the Arduino reports it is generating (8-bit PWM, about 20 mV per step). The trace scrolls at a visual speed that grows with frequency (slowed down so you can see it); the real period is in the readouts. The Time/div knob zooms the time axis (limited to 0.5&ndash;40 periods on screen).</div>
+<div id="msg">Use Chrome or Edge, and close the Arduino IDE Serial Monitor first. Press on a knob and move the mouse in a circle around it to turn it (Shift = fine), or use the mouse wheel, type a value, or double-click to reset. The screen shows the waveform the Arduino reports it is generating (8-bit PWM, about 20 mV per step). The trace scrolls at a visual speed that grows with frequency (slowed down so you can see it); the real period is in the readouts. The Time/div knob zooms the time axis (limited to 0.5&ndash;40 periods on screen). Press Share link and send the link to a friend: they see the waveform live (view only, unless you tick &ldquo;Allow friend to control&rdquo;) as long as this page stays open and the Arduino is connected.</div>
 
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const W = 1000, H = 500;
 const ctx = document.getElementById('scr').getContext('2d');
@@ -128,7 +137,7 @@ function onLine(line) {
     const p = line.split(',');
     const f = parseFloat(p[1]);
     const s = p.slice(2).map(Number);
-    if (s.length === 128 && s.every(Number.isFinite) && Number.isFinite(f)) frame = { f, s, w: state.w };
+    if (s.length === 128 && s.every(Number.isFinite) && Number.isFinite(f)) { frame = { f, s, w: state.w }; broadcast(); }
   }
 }
 
@@ -141,6 +150,13 @@ function setStatus() {
 let sendT = null;
 function scheduleSend() { if (!sendT) sendT = setTimeout(() => { sendT = null; sendSettings(); }, 40); }
 function sendSettings() {
+  if (watchId) {                                         // viewer: ask the host to apply it
+    if (viewerCtl && viewerConn && viewerConn.open) {
+      lastLocalEdit = performance.now();
+      viewerConn.send({ set: { w: state.w, f: state.f, a: state.a, o: state.o, d: state.d, en: state.en } });
+    }
+    return;
+  }
   if (!writer) return;
   const line = `S${state.w} ${Math.round(state.f * 10)} ${Math.round(state.a * 1000)} ${Math.round(state.o * 1000)} ${Math.round(state.d)} ${state.en ? 1 : 0}\n`;
   writer.write(enc.encode(line)).catch(() => {});
@@ -263,7 +279,7 @@ function render(ts) {
   const alive = connected && frame && (now - lastRx < 1500);
   if (!alive) {
     ctx.fillStyle = '#3a5a46'; ctx.font = '600 28px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText(connected ? (frame ? 'NO SIGNAL' : 'WAITING FOR ARDUINO...') : 'NO SIGNAL', W / 2, H / 2 - 10);
+    ctx.fillText(noSigText || (connected ? (frame ? 'NO SIGNAL' : 'WAITING FOR ARDUINO...') : 'NO SIGNAL'), W / 2, H / 2 - 10);
     ctx.textAlign = 'left';
     clearMeas();
     $('clip').textContent = '';
@@ -303,6 +319,119 @@ function render(ts) {
   requestAnimationFrame(render);
 }
 function clearMeas() { for (const id of ['m-f','m-t','m-pp','m-max','m-min','m-avg','m-td']) $(id).textContent = '\u2014'; }
+
+
+// ---------- sharing (WebRTC via PeerJS): the host broadcasts, viewers only watch ----------
+let noSigText = '';
+const watchId = new URLSearchParams(location.search).get('watch');
+let peer = null, conns = [], lastSnap = 0;
+let viewerConn = null, viewerCtl = false, lastLocalEdit = 0;
+
+function snapshot() {
+  const alive = connected && frame && (performance.now() - lastRx < 1500);
+  return { alive: !!alive, frame: alive ? { f: frame.f, s: frame.s } : null, state: Object.assign({}, state), ctl: $('allowCtl').checked };
+}
+function broadcast() {
+  conns = conns.filter(c => c.open);
+  if (!conns.length) return;
+  const snap = snapshot();
+  conns.forEach(c => { try { c.send(snap); } catch {} });
+}
+setInterval(broadcast, 250);
+
+function onGuestCmd(d) {
+  if (!$('allowCtl').checked || !d || !d.set) return;
+  const n = (x, lo, hi, def) => Number.isFinite(+x) ? Math.min(hi, Math.max(lo, +x)) : def;
+  const q = d.set;
+  applyState({ w: Math.round(n(q.w, 0, 3, state.w)), f: n(q.f, 1, 5000, state.f), a: n(q.a, 0, 5, state.a),
+               o: n(q.o, 0, 5, state.o), d: Math.round(n(q.d, 1, 99, state.d)), en: !!q.en });
+  sendSettings();
+}
+
+function stopSharing() {
+  try { peer?.destroy(); } catch {}
+  peer = null; conns = [];
+  $('share').textContent = 'Share link';
+  $('shareLink').style.display = 'none'; $('copy').style.display = 'none'; $('ctlWrap').style.display = 'none'; $('allowCtl').checked = false;
+}
+
+if (!watchId) {
+  $('share').onclick = () => {
+    if (peer) { stopSharing(); return; }
+    if (typeof Peer === 'undefined') { alert('Could not load the sharing library (check your internet connection).'); return; }
+    const id = 'fgen-' + Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(36).padStart(2, '0')).join('').slice(0, 12);
+    peer = new Peer(id);
+    peer.on('open', () => {
+      $('shareLink').value = location.href.split('#')[0].split('?')[0] + '?watch=' + id;
+      $('shareLink').style.display = ''; $('copy').style.display = ''; $('ctlWrap').style.display = '';
+      $('share').textContent = 'Stop sharing';
+    });
+    peer.on('connection', c => {
+      c.on('open', () => { conns.push(c); c.send(snapshot()); });
+      c.on('data', onGuestCmd);
+      c.on('close', () => { conns = conns.filter(x => x !== c); });
+    });
+    peer.on('error', e => { alert('Sharing error: ' + e.type); stopSharing(); });
+  };
+  $('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText($('shareLink').value); } catch { $('shareLink').select(); document.execCommand('copy'); }
+    $('copy').textContent = 'Copied'; setTimeout(() => $('copy').textContent = 'Copy', 1200);
+  };
+}
+
+// ---------- viewer mode (?watch=ID): read-only, shows what the host's Arduino generates ----------
+function applyState(st) {
+  Object.assign(state, st);
+  knobs.f.set(st.f, false); knobs.a.set(st.a, false); knobs.o.set(st.o, false); knobs.d.set(st.d, false);
+  document.querySelectorAll('.wave').forEach(b => b.classList.toggle('active', +b.dataset.w === st.w));
+  knobs.d.root.classList.toggle('dim', st.w !== 1);
+  $('out').textContent = st.en ? 'Output ON' : 'Output OFF';
+  $('out').classList.toggle('off', !st.en);
+}
+function setViewerCtl(on) {
+  viewerCtl = on;
+  document.querySelectorAll('.wave').forEach(b => b.style.pointerEvents = on ? '' : 'none');
+  ['f', 'a', 'o', 'd'].forEach(k => knobs[k].root.style.pointerEvents = on ? '' : 'none');
+  $('out').style.display = on ? '' : 'none';
+  $('viewBadge').textContent = on ? 'CONTROL ENABLED' : 'VIEW ONLY';
+}
+function viewStatus() {
+  $('led').classList.toggle('on', connected);
+  $('status').textContent = connected ? 'Live (viewing)' : 'No signal';
+}
+function onSnap(snap) {
+  lastSnap = performance.now();
+  setViewerCtl(!!snap.ctl);
+  if (snap.state && performance.now() - lastLocalEdit > 800) applyState(snap.state);
+  if (snap.alive && snap.frame) {
+    connected = true; frame = { f: snap.frame.f, s: snap.frame.s, w: state.w }; lastRx = performance.now(); noSigText = '';
+  } else {
+    connected = false; frame = null; noSigText = 'NO SIGNAL'; clearMeas();
+  }
+  viewStatus();
+}
+
+if (watchId) {
+  document.title = 'Arduino Function Generator (view only)';
+  ['connect', 'out', 'share'].forEach(id => $(id).style.display = 'none');
+  $('viewBadge').style.display = '';
+  document.querySelectorAll('.wave').forEach(b => b.style.pointerEvents = 'none');
+  ['f', 'a', 'o', 'd'].forEach(k => knobs[k].root.style.pointerEvents = 'none');   // Time/div stays usable
+  noSigText = 'CONNECTING...'; viewStatus();
+  const lost = t => { setViewerCtl(false); connected = false; frame = null; noSigText = t; clearMeas(); viewStatus(); };
+  if (typeof Peer === 'undefined') lost('CANNOT LOAD LIBRARY');
+  else {
+    const vp = new Peer();
+    vp.on('open', () => {
+      const c = viewerConn = vp.connect(watchId, { reliable: true });
+      c.on('data', onSnap);
+      c.on('close', () => lost('HOST OFFLINE'));
+      setTimeout(() => { if (!lastSnap) lost('HOST NOT FOUND'); }, 10000);
+    });
+    vp.on('error', e => lost(e.type === 'peer-unavailable' ? 'HOST NOT FOUND' : 'CONNECTION ERROR'));
+    setInterval(() => { if (lastSnap && performance.now() - lastSnap > 2500) lost('HOST OFFLINE'); }, 500);
+  }
+}
 
 setStatus(); render();
 </script>
